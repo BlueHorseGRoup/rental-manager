@@ -82,6 +82,9 @@ if (configFilled) {
         startCloudSync(user.uid);
       } else {
         window._currentUser = null;
+        // Clear the previous account's data from memory so it can't show for the next login
+        window._drivers = [];
+        window._docCache = {};
         document.getElementById('login-screen').style.display = 'flex';
         document.getElementById('app-shell').style.display    = 'none';
         if (unsubscribe) { unsubscribe(); unsubscribe = null; }
@@ -188,6 +191,8 @@ window.googleSignIn = async function() {
   try {
     document.getElementById('signin-btn').textContent = '⏳ Signing in…';
     const provider = new GoogleAuthProvider();
+    // Always show the Google account chooser, so a different account can be picked
+    provider.setCustomParameters({ prompt: 'select_account' });
     await signInWithPopup(auth, provider);
   } catch(e) {
     document.getElementById('signin-btn').textContent = '🔵 Sign in with Google';
