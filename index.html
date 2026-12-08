@@ -212,6 +212,7 @@ window.googleSignOut = async function() {
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.31/jspdf.plugin.autotable.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 
 <style>
 /* ── LIGHT THEME (default) ── */
@@ -1238,9 +1239,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
       <div class="upload-zone" onclick="document.getElementById('modal-file').click()" ondragover="event.preventDefault()" ondrop="modalDrop(event)">
         <div class="uz-icon">📂</div>
         <p><strong>Upload this driver's bank statement</strong></p>
-        <small>Click or drag & drop — .csv or .xlsx (Date, Amount, Description)</small>
+        <small>Click or drag & drop — .pdf (bank statement), .csv or .xlsx</small>
       </div>
-      <input type="file" id="modal-file" accept=".csv,.xlsx,.xls" style="display:none" onchange="modalLoadFile(this)">
+      <input type="file" id="modal-file" accept=".pdf,.csv,.xlsx,.xls" style="display:none" onchange="modalLoadFile(this)">
       <div id="modal-file-status" style="font-size:12px;color:var(--green);margin-bottom:12px"></div>
       <div class="datepick-row">
         <div class="fld"><label style="font-size:12px;color:var(--text2);display:block;margin-bottom:5px">📅 Charge rent up to week ending</label><input type="date" id="modal-date"></div>
@@ -2059,6 +2060,7 @@ function goDelete(){if(modalId)deleteDriver(modalId);closeModal();}
 function modalDrop(e){e.preventDefault();const f=e.dataTransfer.files[0];if(f)processFile(f);}
 function modalLoadFile(inp){if(inp.files[0])processFile(inp.files[0]);}
 function processFile(file){
+  if(/\.pdf$/i.test(file.name)||file.type==='application/pdf'){ processPdfStatement(file); return; }
   const reader=new FileReader();
   reader.onload=function(e){
     try{
@@ -2069,6 +2071,67 @@ function processFile(file){
     }catch(err){alert('Could not read file.');}
   };
   reader.readAsArrayBuffer(file);
+}
+// ── Bank statement PDF (e.g. NetBank "Account overview" export) ──
+// Reads the PDF text and turns each transaction into the same [date, amount, description]
+// row the CSV/Excel path produces, so Check Payments works the same way for both.
+async function processPdfStatement(file){
+  const status=document.getElementById('modal-file-status');
+  try{
+    if(!window.pdfjsLib) throw new Error('PDF reader did not load. Check your internet connection and try again.');
+    pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    const data=new Uint8Array(await file.arrayBuffer());
+    const pdf=await pdfjsLib.getDocument({data}).promise;
+    let text='';
+    for(let p=1;p<=pdf.numPages;p++){
+      const page=await pdf.getPage(p);
+      const tc=await page.getTextContent();
+      text+=tc.items.map(it=>it.str+(it.hasEOL?'\n':' ')).join('')+'\n';
+    }
+    modalRows=parseBankPdfText(text);
+    status.textContent=modalRows.length
+      ? 'Loaded '+file.name+' — '+modalRows.length+' transactions found'
+      : 'Loaded '+file.name+' — no transactions found in this PDF';
+    if(!modalRows.length) alert('No transactions were found in this PDF. Try the CSV or Excel version of the statement.');
+  }catch(err){
+    modalRows=[];
+    status.textContent='';
+    alert('Could not read this PDF: '+err.message);
+  }
+}
+function parseBankPdfText(text){
+  const MONTHS={jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12};
+  // Dates look like "Mon 07 Dec 2026" or "07/12/2026"
+  const re=/(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(20\d{2})|(\d{1,2})\/(\d{1,2})\/(20\d{2})/gi;
+  const hits=[]; let m;
+  while((m=re.exec(text))){
+    let d,mo,y;
+    if(m[1]){ d=+m[1]; mo=MONTHS[m[2].slice(0,3).toLowerCase()]; y=+m[3]; }
+    else    { d=+m[4]; mo=+m[5]; y=+m[6]; }
+    hits.push({idx:m.index,end:re.lastIndex,date:String(d).padStart(2,'0')+'/'+String(mo).padStart(2,'0')+'/'+y});
+  }
+  const rows=[];
+  hits.forEach((h,i)=>{
+    const block=text.slice(h.end, i+1<hits.length?hits[i+1].idx:text.length);
+    // Money IN is shown as +$. One date can carry several payments (the bank shows the date once),
+    // so each +$ amount starts its own transaction and runs up to the next amount.
+    const amts=[...block.matchAll(/\+\s*\$\s*([\d,]+\.\d{2})/g)];
+    // The statement lists each transaction as: description, then its +$ amount, then its balance.
+    amts.forEach((cm,k)=>{
+      const segStart=k>0?amts[k-1].index+amts[k-1][0].length:0;
+      const amt=parseFloat(cm[1].replace(/,/g,''));
+      const desc=block.slice(segStart, cm.index)
+        .replace(/Balance\s*-?\s*\$\s*[\d,]+\.\d{2}/gi,' ')
+        .replace(/\bAmount\b/g,' ')
+        .replace(/https?:\S+/g,' ')
+        .replace(/\d{1,2}\/\d{1,2}\/\d{2,4},?\s*\d{1,2}:\d{2}\s*[AP]M/gi,' ')
+        .replace(/Account overview\s*-\s*NetBank/gi,' ')
+        .replace(/\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s*$/,' ')
+        .replace(/\s+/g,' ').trim();
+      rows.push([h.date, amt, desc]);
+    });
+  });
+  return rows;
 }
 function calcPaid(d,rows,toDateISO){
   // NOTE: the "check up to" date sets the RENT period only.
