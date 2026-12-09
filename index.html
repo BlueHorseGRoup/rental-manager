@@ -1785,7 +1785,7 @@ function renderDash(){
   let tDue=0,tPaid=0,tPend=0,rows=[],exRows=[];
   drivers.forEach(d=>{
     const ended=d.endDate&&new Date(d.endDate)<now;
-    const toStr=ended?d.endDate:td;
+    const toStr=ended?d.endDate:(d.lastChecked||td);
     const due=calcDueExact(d.start,toStr,d.rent);
     const wkLabel=daysLabel(d.start,toStr);
     const paid=d.totalPaid||0, exp=expTotal(d), pend=due-paid-exp;
@@ -1824,7 +1824,7 @@ function renderDash(){
 function driverCardHTML(d,isArch){
   const td=cwISO(),now=new Date();
   const ended=d.endDate&&new Date(d.endDate)<now;
-  const toStr=ended?d.endDate:td;
+  const toStr=ended?d.endDate:(d.lastChecked||td);
   const due=calcDueExact(d.start,toStr,d.rent);
   const wkLabel=daysLabel(d.start,toStr);
   const paid=d.totalPaid||0, exp=expTotal(d), pend=due-paid-exp;
@@ -1966,7 +1966,7 @@ function openModal(id){
   modalId=id; modalRows=[]; lastResult=null;
   const td=cwISO(),now=new Date();
   const ended=d.endDate&&new Date(d.endDate)<now;
-  const toStr=ended?d.endDate:td;
+  const toStr=ended?d.endDate:(d.lastChecked||td);
   const due=calcDueExact(d.start,toStr,d.rent);
   const wkLabel=daysLabel(d.start,toStr);
   const paid=d.totalPaid||0, exp=expTotal(d), pend=due-paid-exp;
@@ -2133,23 +2133,134 @@ function parseBankPdfText(text){
   });
   return rows;
 }
-function calcPaid(d,rows,toDateISO){
-  // NOTE: the "check up to" date sets the RENT period only.
-  // Every payment in the file counts, even if it arrived after that date
-  // (e.g. a driver who left in June paying his final rent in July).
+// ── Payments → rent weeks → calendar ──
+// Every payment in the file that belongs to this driver is read here.
+// A transfer that also pays for a service, tyres or rego is split: the expense
+// part is not rent, and it is recorded as an expense when you apply the review.
+const EXP_WORDS=/\b(servic\w*|tyre?s?|tires?|rego|registration)\b/i;
+function parseExpenseAmount(desc){
+  const m1=desc.match(/\$\s*(\d+(?:\.\d{1,2})?)/);                       // "service $180"
+  if(m1) return parseFloat(m1[1]);
+  const m2=desc.match(/(?:servic\w*|tyre?s?|tires?|rego|registration)\D{0,15}?(\d+(?:\.\d{1,2})?)/i); // "service 180"
+  if(m2) return parseFloat(m2[1]);
+  return null;
+}
+function analysePayments(d,rows){
   const parts=d.name.toUpperCase().trim().split(/\s+/).filter(p=>p.length>2);
   const plate=(d.plate||'').toLowerCase().replace(/\s/g,'');
-  let total=0;
+  const items=[];
   rows.forEach(row=>{
     const txDate=parseDMY(String(row[0]||''));
     if(!txDate)return;                       // skip rows with no real date (e.g. a totals row)
     const amt=typeof row[1]==='number'?row[1]:parseFloat(String(row[1]||'').replace(/[^0-9.]/g,''));
     if(!amt||amt<=0||amt>100000)return;
-    const desc=row.slice(2).map(c=>String(c||'')).join(' ').toUpperCase();
+    const rawDesc=row.slice(2).map(c=>String(c||'')).join(' ').replace(/\s+/g,' ').trim();
+    const desc=rawDesc.toUpperCase();
     const descPlain=desc.replace(/\s/g,'');
-    if(parts.some(p=>desc.includes(p))||(plate&&descPlain.includes(plate.toUpperCase())))total+=amt;
+    if(!(parts.some(p=>desc.includes(p))||(plate&&descPlain.includes(plate.toUpperCase()))))return;
+    const isExp=EXP_WORDS.test(rawDesc);
+    let expAmt=0, needsAmt=false;
+    if(isExp){
+      const found=parseExpenseAmount(rawDesc);
+      if(found===null||found<=0) needsAmt=true;          // expense word but no amount: you add it by hand
+      else expAmt=Math.min(found,amt);
+    }
+    items.push({dISO:toISO(String(row[0]).trim()),amt,expAmt,rentAmt:Math.round((amt-expAmt)*100)/100,desc:rawDesc,isExp,needsAmt});
   });
-  return total;
+  return items;
+}
+function calcPaid(d,rows){
+  return Math.round(analysePayments(d,rows).reduce((s,i)=>s+i.rentAmt,0)*100)/100;
+}
+// Local-date parser for ISO (yyyy-mm-dd) and dd/mm/yyyy strings
+function localDate(s){
+  s=String(s||'');
+  if(/^\d{4}-\d{2}-\d{2}$/.test(s)){const [y,m,dd]=s.split('-').map(Number);return new Date(y,m-1,dd);}
+  const p=s.split('/');
+  if(p.length===3) return new Date(+p[2],+p[1]-1,+p[0]);
+  return new Date(s);
+}
+// Each calendar week (ending Sunday) from the driver's start up to the check date owes one week's rent.
+// Money is applied to the oldest unpaid week first, so a two-week payment fills two weeks and
+// two payments in one week fill that week. Anything left over is carried forward as credit.
+function allocateRentWeeks(d,items,toDate){
+  const rent=parseFloat(d.rent)||0;
+  if(rent<=0) return {weeks:[],credit:0};
+  const firstKey=getSundayWeekKey(localDate(d.start));
+  const lastKey=getSundayWeekKey(localDate(toDate));
+  const weeks=[];
+  let cur=localDate(firstKey), guard=0;
+  while(getSundayWeekKey(cur)<=lastKey && guard++<800){
+    weeks.push({wk:getSundayWeekKey(cur),owed:rent,covered:0,lastPay:''});
+    cur=new Date(cur.getFullYear(),cur.getMonth(),cur.getDate()+7);
+  }
+  const pays=items.filter(i=>i.rentAmt>0).sort((a,b)=>a.dISO.localeCompare(b.dISO));
+  let idx=0, credit=0;
+  pays.forEach(p=>{
+    let money=p.rentAmt;
+    while(money>0.004 && idx<weeks.length){
+      const w=weeks[idx];
+      const need=Math.round((w.owed-w.covered)*100)/100;
+      const take=Math.min(money,need);
+      w.covered=Math.round((w.covered+take)*100)/100;
+      w.lastPay=p.dISO;
+      money=Math.round((money-take)*100)/100;
+      if(w.covered>=w.owed-0.004) idx++;
+    }
+    credit=Math.round((credit+money)*100)/100;
+  });
+  weeks.forEach(w=>{ w.status = w.covered>=w.owed-0.004 ? 'paid' : (w.covered>0?'partial':'missed'); });
+  return {weeks,credit};
+}
+function buildCalProposal(d,items,toDate){
+  const alloc=allocateRentWeeks(d,items,toDate);
+  const expenses=items.filter(i=>i.isExp&&i.expAmt>0).map(i=>({key:i.dISO+'|'+i.expAmt+'|'+i.desc,date:i.dISO,amount:i.expAmt,desc:i.desc}));
+  const flagged=items.filter(i=>i.needsAmt).map(i=>({date:i.dISO,desc:i.desc,amt:i.amt}));
+  return {driverId:d.id,weeks:alloc.weeks,credit:alloc.credit,expenses,flagged};
+}
+function escHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function renderCalProposal(p){
+  const el=document.getElementById('modal-result'); if(!el||!p) return;
+  const cnt={paid:0,partial:0,missed:0};
+  p.weeks.forEach(w=>cnt[w.status]++);
+  const open=p.weeks.filter(w=>w.status!=='paid').map(w=>
+    `<div style="display:flex;justify-content:space-between;gap:10px;font-size:12px;padding:3px 0"><span>Week ending ${fmtDate(w.wk)}</span><span style="color:${w.status==='missed'?'var(--red)':'var(--amber)'}">${w.status==='missed'?'Missed':'Partial '+fmtAUD(w.covered)+' of '+fmtAUD(w.owed)}</span></div>`).join('');
+  const exps=p.expenses.map(e=>`<div style="display:flex;justify-content:space-between;gap:10px;font-size:12px;padding:3px 0"><span>${fmtDate(e.date)} · ${escHtml(e.desc.slice(0,60))}</span><span style="color:var(--green)">${fmtAUD(e.amount)}</span></div>`).join('');
+  const flg=p.flagged.map(f=>`<div style="font-size:12px;color:var(--amber);padding:3px 0">⚠ ${fmtDate(f.date)} · ${escHtml(f.desc.slice(0,60))} — expense word found but no amount. Add it in Expenses by hand.</div>`).join('');
+  el.insertAdjacentHTML('beforeend',`<div id="cal-proposal" style="margin-top:14px;padding:12px;border:1px solid var(--border);border-radius:10px;background:var(--surface2,transparent)">
+    <div style="font-weight:700;margin-bottom:6px">📅 Calendar & expenses — review before applying</div>
+    <div style="font-size:12px;color:var(--text2);margin-bottom:8px">${cnt.paid} weeks paid · ${cnt.partial} partial · ${cnt.missed} missed${p.credit>0?' · '+fmtAUD(p.credit)+' carried forward':''}</div>
+    ${open?`<div style="font-size:12px;font-weight:600;margin-top:4px">Weeks not fully paid</div>${open}`:'<div style="font-size:12px;color:var(--green)">Every week in this period is paid.</div>'}
+    ${p.expenses.length?`<div style="font-size:12px;font-weight:600;margin-top:10px">Out-of-pocket expenses found (rent part excluded)</div>${exps}`:'<div style="font-size:12px;color:var(--text3);margin-top:10px">No service, tyre or rego payments found.</div>'}
+    ${flg}
+    <button type="button" class="btn accent sm" style="margin-top:12px;width:100%" onclick="applyCalProposal()">✅ Apply to calendar & expenses</button>
+    <div style="font-size:11px;color:var(--text3);margin-top:6px">You can still click any week on the calendar to fix it afterwards.</div>
+  </div>`);
+}
+function applyCalProposal(){
+  const p=window._calProposal; if(!p) return;
+  const idx=window._drivers.findIndex(x=>x.id===p.driverId); if(idx<0) return;
+  const d=window._drivers[idx];
+  d.calMarks=d.calMarks||{}; d.calNotes=d.calNotes||{};
+  if(!Array.isArray(d.expenses)) d.expenses=[];
+  p.weeks.forEach(w=>{ d.calMarks[w.wk]={s:w.status, d: w.status==='missed'?w.wk:(w.lastPay||w.wk)}; });
+  let added=0;
+  p.expenses.forEach(e=>{
+    if(d.expenses.some(x=>x.key===e.key)) return;            // already recorded
+    d.expenses.push({id:'e'+Date.now()+Math.random().toString(36).slice(2,6),date:e.date,desc:e.desc.slice(0,120),amount:Math.round(e.amount*100)/100,key:e.key,auto:true});
+    added++;
+    const kw=(e.desc.match(EXP_WORDS)||['expense'])[0].toLowerCase();
+    const note=`Driver paid $${e.amount} for ${kw} (bank transfer)`;
+    const cur=d.calNotes[e.date]||'';
+    if(!cur.includes(note)) d.calNotes[e.date]=cur?cur+'\n'+note:note;
+  });
+  window.saveData();
+  window._calProposal=null;
+  const box=document.getElementById('cal-proposal');
+  if(box) box.innerHTML=`<div style="font-weight:700;color:var(--green)">✅ Applied: ${p.weeks.length} weeks on the calendar, ${added} expense${added===1?'':'s'} added.</div><div style="font-size:12px;color:var(--text3);margin-top:4px">Fix anything wrong by clicking the week on the calendar.</div>`;
+  if(typeof renderCalendar==='function') renderCalendar();
+  renderDash(); renderGrid();
+  showToast('Calendar & expenses updated');
 }
 function runCheck(){
   if(!modalRows.length){alert('Please upload the bank file first.');return;}
@@ -2159,13 +2270,17 @@ function runCheck(){
   const toStr=ended?d.endDate:toDate;
   const due=calcDueExact(d.start,toStr,d.rent);
   const wkLabel=daysLabel(d.start,toStr);
-  const paid=calcPaid(d,modalRows,toDate), exp=expTotal(d), pend=due-paid-exp;
+  const items=analysePayments(d,modalRows);
+  const paid=Math.round(items.reduce((s,i)=>s+i.rentAmt,0)*100)/100;
+  const exp=expTotal(d), pend=due-paid-exp;
   const idx=window._drivers.findIndex(x=>x.id===modalId);
   if(idx>-1){window._drivers[idx].totalPaid=paid;window._drivers[idx].checkedOnce=true;window._drivers[idx].lastChecked=toDate;}
   window.saveData();
   lastResult={d:window._drivers[idx]||d,due,paid,pend,wkLabel,toDate,exp};
   updateModalStats(due,paid,pend,wkLabel,d.rent,exp);
   showResult(due,paid,pend,wkLabel,d.rent,toDate,exp);
+  window._calProposal=buildCalProposal(d,items,toDate);
+  renderCalProposal(window._calProposal);
   renderDash(); renderGrid(); renderArchive();
 }
 
