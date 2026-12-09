@@ -2146,7 +2146,10 @@ function parseExpenseAmount(desc){
   return null;
 }
 function analysePayments(d,rows){
-  const parts=d.name.toUpperCase().trim().split(/\s+/).filter(p=>p.length>2);
+  // Name matching uses the first name(s) only, not the surname: a surname such as KHAN or KUMAR
+  // is shared by other people who pay the account. The plate is the strongest match.
+  const words=d.name.toUpperCase().trim().split(/\s+/).filter(p=>p.length>2);
+  const parts=words.length>1?words.slice(0,-1):words;
   const plate=(d.plate||'').toLowerCase().replace(/\s/g,'');
   const items=[];
   rows.forEach(row=>{
