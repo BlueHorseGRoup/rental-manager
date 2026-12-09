@@ -1418,9 +1418,12 @@ function getSundayWeekKey(date){
 
 function markOf(marks,wk){
   const m=marks[wk];
-  if(!m)return {s:'',d:''};
-  if(typeof m==='string')return {s:m,d:''};      // older saves stored just the status
-  return {s:m.s||'',d:m.d||''};
+  if(!m)return {s:'',d:'',ds:[]};
+  if(typeof m==='string')return {s:m,d:'',ds:[]};      // older saves stored just the status
+  // ds = every date rent was paid in this week (a week can be paid on several days).
+  // Older saves only have d, so fall back to that single date.
+  const ds=Array.isArray(m.ds)?m.ds.slice():(m.d&&m.s!=='missed'?[m.d]:[]);
+  return {s:m.s||'',d:m.d||'',ds};
 }
 function renderCalendar(){
   const driverId=document.getElementById('cal-driver').value;
@@ -1499,9 +1502,9 @@ function renderCalendar(){
       else if(mk.s==='partial') cls+=' partial';
       else if(mk.s==='missed'&&!inFuture&&!beforeStart) cls+=' missed';
       else if(isGap) cls+=' missed gap';
-      if(mk.d===dISO&&mk.s) cls+=' paydate';
+      if(mk.s&&mk.s!=='missed'&&mk.ds.includes(dISO)) cls+=' paydate';
       const label=beforeStart?'Before this driver started'
-        :(mk.s?`Week ending ${fmtDate(weekKey)} — ${mk.s}${mk.d?' on '+fmtDate(mk.d):''}`
+        :(mk.s?`Week ending ${fmtDate(weekKey)} — ${mk.s}${mk.ds.length?' on '+mk.ds.map(fmtDate).join(', '):''}`
              :(isGap?`Week ending ${fmtDate(weekKey)} — no payment recorded`
                    :`Click to mark week ending ${fmtDate(weekKey)}`));
       const click=beforeStart?'':`onclick="toggleDayMark('${driverId}','${weekKey}','${dISO}')"`;
@@ -1524,16 +1527,27 @@ async function toggleDayMark(driverId,weekKey,dayISO){
   if(!window._drivers[idx].calMarks) window._drivers[idx].calMarks={};
   const marks=window._drivers[idx].calMarks;
   const cur=markOf(marks,weekKey);
+  const has=cur.ds.includes(dayISO);
   let msg;
-  if(cur.s&&cur.d&&cur.d!==dayISO){
-    // Week already marked, different date clicked — move the payment date
-    marks[weekKey]={s:cur.s,d:dayISO};
-    msg='Payment date moved to '+fmtDate(dayISO);
+  if(cur.s==='missed'){
+    // Missed week: one click clears it
+    delete marks[weekKey]; msg='Mark cleared';
+  }else if(!has){
+    // A payment date not yet recorded for this week: add it
+    const ds=[...cur.ds,dayISO].sort();
+    const s=cur.s||'paid';
+    marks[weekKey]={s,d:dayISO,ds};
+    msg=cur.s?'Added payment on '+fmtDate(dayISO):'Paid — '+fmtDate(dayISO);
+  }else if(cur.ds.length>1){
+    // One of several payment dates: remove just this one
+    const ds=cur.ds.filter(x=>x!==dayISO);
+    marks[weekKey]={s:cur.s,d:ds[ds.length-1],ds};
+    msg='Removed payment on '+fmtDate(dayISO);
   }else{
-    // Same date (or unmarked week) — step through the statuses
-    const next=cur.s===''?'paid':cur.s==='paid'?'partial':cur.s==='partial'?'missed':'';
+    // Only date left in the week: step the status paid → partial → cleared
+    const next=cur.s==='paid'?'partial':'';
     if(next===''){delete marks[weekKey];msg='Mark cleared';}
-    else{marks[weekKey]={s:next,d:dayISO};msg=next.charAt(0).toUpperCase()+next.slice(1)+' — '+fmtDate(dayISO);}
+    else{marks[weekKey]={s:next,d:dayISO,ds:[dayISO]};msg='Partial — '+fmtDate(dayISO);}
   }
   window.saveData();
   renderCalendar();
@@ -2194,7 +2208,7 @@ function allocateRentWeeks(d,items,toDate){
   const weeks=[];
   let cur=localDate(firstKey), guard=0;
   while(getSundayWeekKey(cur)<=lastKey && guard++<800){
-    weeks.push({wk:getSundayWeekKey(cur),owed:rent,covered:0,lastPay:''});
+    weeks.push({wk:getSundayWeekKey(cur),owed:rent,covered:0,lastPay:'',pays:[]});
     cur=new Date(cur.getFullYear(),cur.getMonth(),cur.getDate()+7);
   }
   const pays=items.filter(i=>i.rentAmt>0).sort((a,b)=>a.dISO.localeCompare(b.dISO));
@@ -2207,6 +2221,7 @@ function allocateRentWeeks(d,items,toDate){
       const take=Math.min(money,need);
       w.covered=Math.round((w.covered+take)*100)/100;
       w.lastPay=p.dISO;
+      if(!w.pays.includes(p.dISO)) w.pays.push(p.dISO);
       money=Math.round((money-take)*100)/100;
       if(w.covered>=w.owed-0.004) idx++;
     }
@@ -2253,7 +2268,11 @@ function applyCalProposal(){
   const d=window._drivers[idx];
   d.calMarks=d.calMarks||{}; d.calNotes=d.calNotes||{};
   if(!Array.isArray(d.expenses)) d.expenses=[];
-  p.weeks.forEach(w=>{ d.calMarks[w.wk]={s:w.status, d: w.status==='missed'?w.wk:(w.lastPay||w.wk)}; });
+  p.weeks.forEach(w=>{
+    if(w.status==='missed'){ d.calMarks[w.wk]={s:'missed', d:w.wk}; return; }
+    const ds=(w.pays&&w.pays.length?w.pays:[w.lastPay||w.wk]).slice().sort();
+    d.calMarks[w.wk]={s:w.status, d:ds[ds.length-1], ds};
+  });
   let added=0;
   p.expenses.forEach(e=>{
     if(d.expenses.some(x=>x.key===e.key)) return;            // already recorded
